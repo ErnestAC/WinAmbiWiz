@@ -1,4 +1,3 @@
-```bat
 @echo off
 setlocal
 
@@ -53,9 +52,10 @@ echo Installing AmbiWiz dependencies...
 echo.
 echo   - dxcam
 echo   - numpy
+echo   - dxcam WinRT extras (better fullscreen capture)
 echo.
 
-python -m pip install --upgrade dxcam numpy
+python -m pip install --upgrade "dxcam[winrt]" numpy
 
 if errorlevel 1 (
     echo.
@@ -114,4 +114,3 @@ echo     python ambiwiz.py
 echo.
 
 pause
-```

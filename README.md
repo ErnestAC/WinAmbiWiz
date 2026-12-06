@@ -18,7 +18,10 @@ The lights are treated as a single illumination zone. Every configured WiZ light
 - Black-screen detection
 - Configurable sampling density
 - UDP communication directly with WiZ lights
+- Automatic recovery when fullscreen apps freeze the capture, with a low-resolution fallback capture
 - No WSL, PipeWire, D-Bus, GNOME or GStreamer required
+
+> **Note:** AmbiWiz cannot react to DRM-protected video such as Netflix, Hulu, Disney+, Prime Video or Max. See [Limitations](#limitations).
 
 ## Requirements
 
@@ -35,7 +38,7 @@ Open Command Prompt in the AmbiWiz directory and run:
 
 Or install the dependencies manually:
 
-    python -m pip install -r requirements.txt
+    python -m pip install --upgrade "dxcam[winrt]" numpy
 
 ## Configuration
 
@@ -90,6 +93,21 @@ The screen is sampled rather than processing every pixel:
     SAMPLE_ROWS = 18
 
 Increasing these values analyzes more pixels but uses more CPU.
+
+### Fullscreen apps
+
+Some fullscreen games and apps cause Desktop Duplication to stop delivering new frames, which would otherwise freeze the lights on the last desktop color. AmbiWiz detects this and switches to a low-resolution GDI capture until the main capture works again:
+
+    CAPTURE_BACKEND = "dxgi"            # or "winrt" (Windows Graphics Capture)
+    STALE_FRAME_TIMEOUT = 2.0           # seconds without new frames before falling back
+    GDI_FALLBACK = True                 # low-res GDI screen capture
+    PRINTWINDOW_FALLBACK = True         # ask the fullscreen window to render itself if GDI sees black
+    MAIN_CAPTURE_RETRY_INTERVAL = 10.0  # how often to retry the main capture
+    AUTO_FALLBACK_AFTER = 3             # switch dxgi -> winrt after this many failed retries
+
+The `winrt` backend requires the `dxcam[winrt]` extras, which `install.bat` installs.
+
+If a game still produces no lighting, switch it from exclusive fullscreen to borderless or windowed fullscreen in its settings.
 
 ## Running
 
@@ -156,7 +174,63 @@ If you have multiple monitors, set this to the desired DXGI output index.
 
 If you want the Windows version to combine all monitors into one shared color, that can be added without changing the WiZ/color-processing portion of the program.
 
+## Limitations
+
+### DRM-protected streaming video does not work
+
+AmbiWiz **does not work with DRM-protected video on Windows.** While protected video is playing, AmbiWiz sees a black screen and turns the lights off. This happens in every browser (Firefox, Chrome, Edge) and in the services' own Windows apps.
+
+#### Services that will not work
+
+These services protect their video with Google's **Widevine** DRM in browsers. Edge and the Windows apps may use Microsoft's PlayReady instead, with the same result.
+
+| Service | Notes |
+| --- | --- |
+| Netflix | |
+| Hulu | |
+| Disney+ | |
+| Amazon Prime Video | Including Freevee and channel subscriptions |
+| Max (HBO Max) | |
+| Apple TV+ | On the web (tv.apple.com) |
+| Paramount+ | |
+| Peacock | |
+| Crunchyroll | |
+| ESPN+ | |
+| DAZN | |
+| Starz | |
+| MGM+ | |
+| Discovery+ | |
+| Sling TV, Fubo, Philo, YouTube TV | Live TV services |
+| YouTube | **Only** purchased/rented movies and TV shows and YouTube Primetime Channels. Regular YouTube videos work. |
+| Google TV / Google Play Movies, Fandango at Home (Vudu) | Purchased or rented movies |
+
+This list is not complete. Any service that requires Firefox's "Play DRM-controlled content" setting to be enabled is protected with Widevine and will not work.
+
+#### Why it does not work
+
+1. **The video is encrypted.** The streaming service sends the video encrypted. Only the Widevine module that runs inside the browser can decrypt it, and it does so only after the service's license server has approved the playback.
+2. **The service sets the rules.** The license that comes with each video states how it must be protected, for example that it must not be screen-captured. Widevine, the graphics driver and Windows enforce those rules. The user and AmbiWiz cannot change them.
+3. **Windows blacks out every capture.** The decrypted frames are placed in protected graphics memory, or in a window marked as protected. Windows shows them on the monitor, but substitutes black for the protected area in any screen capture. That includes Desktop Duplication, Windows Graphics Capture, GDI, PrintWindow, screenshots and recording software such as OBS.
+
+AmbiWiz can only analyze what Windows' capture interfaces give it, and for protected video that is a black image. The protection is working as designed, and AmbiWiz does not attempt to bypass it.
+
+#### How to tell if a video is protected
+
+Take a screenshot (Win+Shift+S) while it is playing. If the video area is black in the screenshot, the video is DRM-protected and AmbiWiz cannot react to it.
+
+#### What still works
+
+Unprotected content works normally, for example games, regular YouTube videos, local video files, Twitch, photos and the desktop.
+
 ## Troubleshooting
+
+### Lights turn off while streaming video
+
+The video is DRM-protected. See [Limitations](#limitations).
+
+### Lights freeze in fullscreen games
+
+See [Fullscreen apps](#fullscreen-apps).
 
 ### `dxcam` cannot be installed
 
@@ -165,7 +239,7 @@ Make sure you are using a supported 64-bit Windows Python installation.
 Then try:
 
     python -m pip install --upgrade pip
-    python -m pip install dxcam numpy
+    python -m pip install "dxcam[winrt]" numpy
 
 ### Python is not recognized
 
@@ -221,7 +295,6 @@ For example:
 
     AmbiWiz/
     ├── ambiwiz.py
-    ├── requirements.txt
     ├── install.bat
     └── README.md
 

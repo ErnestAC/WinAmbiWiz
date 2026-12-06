@@ -11,12 +11,16 @@ Both WiZ lights are treated as ONE illumination zone.
 """
 
 import colorsys
+import ctypes
+import importlib.util
+import ctypes.wintypes
 import json
 import socket
 import sys
 import time
 
 import dxcam
+import numpy as np
 
 
 # ============================================================
@@ -44,6 +48,40 @@ WIZ_PORT = 38899
 CAPTURE_MONITOR = 0
 
 CAPTURE_FPS = 30
+
+# Capture backend:
+#   "dxgi"  = Desktop Duplication (default, fastest)
+#   "winrt" = Windows Graphics Capture. Often more reliable with
+#             fullscreen games/videos. Requires:
+#             python -m pip install "dxcam[winrt]"
+CAPTURE_BACKEND = "dxgi"
+
+# If a fullscreen app is in the foreground and no NEW frame has
+# arrived for this many seconds, the capture is recreated.
+# (Desktop Duplication frequently stalls when a game switches
+# to/from fullscreen, which would otherwise freeze the lights
+# on the last desktop color.)
+STALE_FRAME_TIMEOUT = 2.0
+
+# Low-resolution GDI fallback.
+# While a fullscreen app has frozen the main capture, the screen
+# is downscaled with GDI to a tiny image (SAMPLE_COLUMNS x
+# SAMPLE_ROWS) so the lights keep following the picture.
+GDI_FALLBACK = True
+
+# If GDI only sees black, ask the fullscreen window to render
+# itself (PrintWindow). Works for many borderless/DirectX games
+# but costs more per frame.
+PRINTWINDOW_FALLBACK = True
+
+# While on the fallback, retry the main capture this often
+# (seconds) to see whether it works again.
+MAIN_CAPTURE_RETRY_INTERVAL = 10.0
+
+# After this many stale-capture restarts in a row while
+# fullscreen, automatically switch from "dxgi" to "winrt"
+# (only if the winrt extras are installed).
+AUTO_FALLBACK_AFTER = 3
 
 # Number of pixels sampled horizontally/vertically.
 SAMPLE_COLUMNS = 32
@@ -99,6 +137,17 @@ last_sent_color = [-100, -100, -100]
 last_debug_time = 0.0
 
 last_frame_time = 0.0
+
+active_backend = CAPTURE_BACKEND
+
+
+def winrt_available():
+    try:
+        return importlib.util.find_spec(
+            "winrt.windows.graphics.capture"
+        ) is not None
+    except Exception:
+        return False
 
 
 # ============================================================
@@ -286,6 +335,273 @@ def smooth_color(current, target):
 
 
 # ============================================================
+# FULLSCREEN DETECTION
+# ============================================================
+
+_user32 = ctypes.windll.user32
+
+MONITOR_DEFAULTTONEAREST = 2
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.wintypes.DWORD),
+        ("rcMonitor", ctypes.wintypes.RECT),
+        ("rcWork", ctypes.wintypes.RECT),
+        ("dwFlags", ctypes.wintypes.DWORD),
+    ]
+
+
+def foreground_is_fullscreen():
+    """True if the foreground window covers its whole monitor."""
+
+    try:
+        hwnd = _user32.GetForegroundWindow()
+
+        if not hwnd:
+            return False
+
+        # Ignore the desktop and the shell (taskbar).
+        if hwnd in (
+            _user32.GetDesktopWindow(),
+            _user32.GetShellWindow(),
+        ):
+            return False
+
+        rect = ctypes.wintypes.RECT()
+
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False
+
+        monitor = _user32.MonitorFromWindow(
+            hwnd,
+            MONITOR_DEFAULTTONEAREST
+        )
+
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+
+        if not _user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            return False
+
+        mon = info.rcMonitor
+
+        return (
+            rect.left <= mon.left
+            and rect.top <= mon.top
+            and rect.right >= mon.right
+            and rect.bottom >= mon.bottom
+        )
+
+    except Exception:
+        return False
+
+
+# ============================================================
+# LOW-RES GDI FALLBACK CAPTURE
+# ============================================================
+
+_gdi32 = ctypes.windll.gdi32
+
+_HANDLE = ctypes.wintypes.HANDLE
+_HDC = ctypes.wintypes.HDC
+_HWND = ctypes.wintypes.HWND
+
+_user32.GetDC.restype = _HDC
+_user32.GetDC.argtypes = [_HWND]
+_user32.ReleaseDC.argtypes = [_HWND, _HDC]
+_user32.GetForegroundWindow.restype = _HWND
+_user32.GetDesktopWindow.restype = _HWND
+_user32.GetShellWindow.restype = _HWND
+_user32.GetWindowRect.argtypes = [_HWND, ctypes.POINTER(ctypes.wintypes.RECT)]
+_user32.MonitorFromWindow.restype = _HANDLE
+_user32.MonitorFromWindow.argtypes = [_HWND, ctypes.wintypes.DWORD]
+_user32.GetMonitorInfoW.argtypes = [_HANDLE, ctypes.c_void_p]
+_user32.PrintWindow.argtypes = [_HWND, _HDC, ctypes.wintypes.UINT]
+
+_gdi32.CreateCompatibleDC.restype = _HDC
+_gdi32.CreateCompatibleDC.argtypes = [_HDC]
+_gdi32.CreateCompatibleBitmap.restype = _HANDLE
+_gdi32.CreateCompatibleBitmap.argtypes = [_HDC, ctypes.c_int, ctypes.c_int]
+_gdi32.CreateDIBSection.restype = _HANDLE
+_gdi32.CreateDIBSection.argtypes = [
+    _HDC, ctypes.c_void_p, ctypes.wintypes.UINT,
+    ctypes.POINTER(ctypes.c_void_p), _HANDLE, ctypes.wintypes.DWORD,
+]
+_gdi32.SelectObject.restype = _HANDLE
+_gdi32.SelectObject.argtypes = [_HDC, _HANDLE]
+_gdi32.DeleteObject.argtypes = [_HANDLE]
+_gdi32.DeleteDC.argtypes = [_HDC]
+_gdi32.SetStretchBltMode.argtypes = [_HDC, ctypes.c_int]
+_gdi32.SetBrushOrgEx.argtypes = [_HDC, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+_gdi32.StretchBlt.argtypes = [
+    _HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    _HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.wintypes.DWORD,
+]
+_gdi32.GdiFlush.argtypes = []
+
+SRCCOPY = 0x00CC0020
+CAPTUREBLT = 0x40000000
+HALFTONE = 4
+PW_RENDERFULLCONTENT = 0x00000002
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", ctypes.wintypes.DWORD),
+        ("biWidth", ctypes.wintypes.LONG),
+        ("biHeight", ctypes.wintypes.LONG),
+        ("biPlanes", ctypes.wintypes.WORD),
+        ("biBitCount", ctypes.wintypes.WORD),
+        ("biCompression", ctypes.wintypes.DWORD),
+        ("biSizeImage", ctypes.wintypes.DWORD),
+        ("biXPelsPerMeter", ctypes.wintypes.LONG),
+        ("biYPelsPerMeter", ctypes.wintypes.LONG),
+        ("biClrUsed", ctypes.wintypes.DWORD),
+        ("biClrImportant", ctypes.wintypes.DWORD),
+    ]
+
+
+def _monitor_rect(hwnd):
+    monitor = _user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    info = _MONITORINFO()
+    info.cbSize = ctypes.sizeof(_MONITORINFO)
+    if not _user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        return None
+    r = info.rcMonitor
+    return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+
+class GdiCapture:
+    """
+    Very cheap low-resolution screen capture.
+
+    Downscales the monitor that holds the foreground window into a
+    tiny BGRA image using GDI HALFTONE stretching (which averages
+    pixels), so the result works directly with
+    calculate_screen_color().
+    """
+
+    def __init__(self, width=SAMPLE_COLUMNS, height=SAMPLE_ROWS):
+        self.width = width
+        self.height = height
+
+        self.screen_dc = _user32.GetDC(None)
+        self.mem_dc = _gdi32.CreateCompatibleDC(self.screen_dc)
+
+        header = _BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        header.biWidth = width
+        header.biHeight = -height  # top-down
+        header.biPlanes = 1
+        header.biBitCount = 32
+        header.biCompression = 0  # BI_RGB
+
+        self._bits = ctypes.c_void_p()
+        self.bitmap = _gdi32.CreateDIBSection(
+            self.mem_dc, ctypes.byref(header), 0,
+            ctypes.byref(self._bits), None, 0,
+        )
+        if not self.bitmap:
+            raise OSError("CreateDIBSection failed")
+
+        self._old = _gdi32.SelectObject(self.mem_dc, self.bitmap)
+        _gdi32.SetStretchBltMode(self.mem_dc, HALFTONE)
+        _gdi32.SetBrushOrgEx(self.mem_dc, 0, 0, None)
+
+        self._buffer = (ctypes.c_ubyte * (width * height * 4)).from_address(
+            self._bits.value
+        )
+
+        # PrintWindow scratch surface (full window size).
+        self._pw_dc = None
+        self._pw_bitmap = None
+        self._pw_old = None
+        self._pw_size = None
+
+    def _read(self):
+        _gdi32.GdiFlush()
+        return np.frombuffer(self._buffer, dtype=np.uint8).reshape(
+            self.height, self.width, 4
+        ).copy()
+
+    def _grab_screen(self, hwnd):
+        rect = _monitor_rect(hwnd)
+        if rect is None:
+            return None
+        x, y, w, h = rect
+        ok = _gdi32.StretchBlt(
+            self.mem_dc, 0, 0, self.width, self.height,
+            self.screen_dc, x, y, w, h,
+            SRCCOPY | CAPTUREBLT,
+        )
+        return self._read() if ok else None
+
+    def _ensure_pw_surface(self, w, h):
+        if self._pw_size == (w, h):
+            return
+        self._release_pw_surface()
+        self._pw_dc = _gdi32.CreateCompatibleDC(self.screen_dc)
+        self._pw_bitmap = _gdi32.CreateCompatibleBitmap(self.screen_dc, w, h)
+        self._pw_old = _gdi32.SelectObject(self._pw_dc, self._pw_bitmap)
+        self._pw_size = (w, h)
+
+    def _release_pw_surface(self):
+        if self._pw_dc:
+            _gdi32.SelectObject(self._pw_dc, self._pw_old)
+            _gdi32.DeleteObject(self._pw_bitmap)
+            _gdi32.DeleteDC(self._pw_dc)
+        self._pw_dc = self._pw_bitmap = self._pw_old = self._pw_size = None
+
+    def _grab_window(self, hwnd):
+        rect = ctypes.wintypes.RECT()
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w <= 0 or h <= 0:
+            return None
+        self._ensure_pw_surface(w, h)
+        if not _user32.PrintWindow(hwnd, self._pw_dc, PW_RENDERFULLCONTENT):
+            return None
+        ok = _gdi32.StretchBlt(
+            self.mem_dc, 0, 0, self.width, self.height,
+            self._pw_dc, 0, 0, w, h,
+            SRCCOPY,
+        )
+        return self._read() if ok else None
+
+    def grab(self):
+        hwnd = _user32.GetForegroundWindow()
+
+        frame = self._grab_screen(hwnd)
+
+        # Exclusive-fullscreen games often show up black to GDI.
+        if (
+            PRINTWINDOW_FALLBACK
+            and hwnd
+            and (frame is None or int(frame[:, :, :3].max()) <= DARK_THRESHOLD)
+        ):
+            window_frame = self._grab_window(hwnd)
+            if window_frame is not None:
+                frame = window_frame
+
+        return frame
+
+    def release(self):
+        self._release_pw_surface()
+        if self.mem_dc:
+            _gdi32.SelectObject(self.mem_dc, self._old)
+            _gdi32.DeleteObject(self.bitmap)
+            _gdi32.DeleteDC(self.mem_dc)
+            self.mem_dc = None
+        if self.screen_dc:
+            _user32.ReleaseDC(None, self.screen_dc)
+            self.screen_dc = None
+
+
+# ============================================================
 # CREATE CAMERA
 # ============================================================
 
@@ -299,14 +615,21 @@ def create_camera():
     camera = dxcam.create(
         output_idx=CAPTURE_MONITOR,
         output_color="BGRA",
+        backend=active_backend,
         processor_backend="numpy",
         max_buffer_len=8,
     )
 
-    print(
-        "Capture: Windows Desktop Duplication",
-        flush=True
-    )
+    if active_backend == "winrt":
+        print(
+            "Capture: Windows Graphics Capture (WinRT)",
+            flush=True
+        )
+    else:
+        print(
+            "Capture: Windows Desktop Duplication",
+            flush=True
+        )
 
     print(
         f"DXGI monitor/output index: "
@@ -495,7 +818,46 @@ def main():
 
     print()
 
+    global active_backend
+
     camera = None
+
+    # Stale-frame tracking.
+    last_frame_ticks = None
+    last_new_frame_time = time.monotonic()
+    fresh_frames = 0
+    stale_restarts = 0
+
+    # Low-res fallback.
+    gdi = None
+    using_fallback = False
+    last_restart_time = 0.0
+
+    def fallback_lighting(duration):
+        """Drive the lights from the GDI capture for `duration`
+        seconds while the main capture is unavailable."""
+
+        nonlocal gdi
+
+        end = time.monotonic() + duration
+
+        while time.monotonic() < end:
+
+            if GDI_FALLBACK:
+                try:
+                    if gdi is None:
+                        gdi = GdiCapture()
+                    gdi_frame = gdi.grab()
+                    if gdi_frame is not None:
+                        update_lights(gdi_frame)
+                except Exception as error:
+                    print(
+                        f"GDI fallback error: {error}",
+                        flush=True
+                    )
+                    time.sleep(1)
+
+            time.sleep(UPDATE_INTERVAL)
 
     try:
 
@@ -511,11 +873,16 @@ def main():
 
                     camera = start_camera()
 
-                    print()
-                    print(
-                        "AmbiWiz capture is active."
-                    )
-                    print()
+                    last_frame_ticks = None
+                    fresh_frames = 0
+
+                    if not using_fallback:
+                        last_new_frame_time = time.monotonic()
+                        print()
+                        print(
+                            "AmbiWiz capture is active."
+                        )
+                        print()
 
                 except Exception as error:
 
@@ -525,11 +892,22 @@ def main():
                         "screen capture:"
                     )
                     print(error)
+
+                    if active_backend == "winrt":
+                        print(
+                            "WinRT capture unavailable; "
+                            "falling back to Desktop "
+                            "Duplication. (Install with: "
+                            'python -m pip install "dxcam[winrt]")'
+                        )
+                        active_backend = "dxgi"
+
                     print(
-                        "Retrying in 2 seconds..."
+                        "Retrying in 2 seconds "
+                        "(using low-res fallback meanwhile)..."
                     )
 
-                    time.sleep(2)
+                    fallback_lighting(2)
 
                     continue
 
@@ -555,9 +933,104 @@ def main():
 
                 camera = None
 
-                time.sleep(1)
+                fallback_lighting(1)
 
                 continue
+
+            # ------------------------------------------------
+            # Detect a frozen capture
+            # ------------------------------------------------
+            # With video_mode=True, DXcam repeats the previous
+            # frame when no new one arrives. When a fullscreen
+            # app takes over the display, Desktop Duplication
+            # can stop delivering frames entirely, so the
+            # lights would freeze on the old desktop color.
+            # Detect that via the frame timestamp, switch to the
+            # low-res GDI fallback, and periodically retry the
+            # main capture.
+
+            now = time.monotonic()
+
+            try:
+                frame_ticks = camera.latest_frame_ticks
+            except Exception:
+                frame_ticks = None
+
+            if frame_ticks != last_frame_ticks:
+                last_frame_ticks = frame_ticks
+                last_new_frame_time = now
+                fresh_frames += 1
+            elif now - last_new_frame_time > 0.5:
+                fresh_frames = 0
+
+            fullscreen = foreground_is_fullscreen()
+
+            stale = (
+                fullscreen
+                and now - last_new_frame_time
+                >= STALE_FRAME_TIMEOUT
+            )
+
+            if using_fallback:
+                # Leave the fallback once the main capture is
+                # clearly delivering frames again, or the
+                # fullscreen app is gone.
+                if not fullscreen or fresh_frames >= 3:
+                    print(
+                        "Main capture is working again.",
+                        flush=True
+                    )
+                    using_fallback = False
+                    stale_restarts = 0
+            elif stale:
+                print(
+                    "Fullscreen app froze the main capture. "
+                    "Using low-res fallback capture...",
+                    flush=True
+                )
+                using_fallback = True
+                last_restart_time = now
+
+            if using_fallback:
+
+                if GDI_FALLBACK:
+                    try:
+                        if gdi is None:
+                            gdi = GdiCapture()
+                        gdi_frame = gdi.grab()
+                        if gdi_frame is not None:
+                            frame = gdi_frame
+                    except Exception as error:
+                        print(
+                            f"GDI fallback error: {error}",
+                            flush=True
+                        )
+
+                # Periodically recreate the main capture to see
+                # whether it works again.
+                if (
+                    now - last_restart_time
+                    >= MAIN_CAPTURE_RETRY_INTERVAL
+                ):
+                    last_restart_time = now
+                    stale_restarts += 1
+
+                    stop_camera(camera)
+                    camera = None
+
+                    if (
+                        active_backend == "dxgi"
+                        and AUTO_FALLBACK_AFTER > 0
+                        and stale_restarts >= AUTO_FALLBACK_AFTER
+                        and winrt_available()
+                    ):
+                        print(
+                            "Desktop Duplication keeps stalling "
+                            "in fullscreen; trying WinRT capture.",
+                            flush=True
+                        )
+                        active_backend = "winrt"
+                        stale_restarts = 0
 
             # ------------------------------------------------
             # Process
@@ -586,6 +1059,9 @@ def main():
     finally:
 
         stop_camera(camera)
+
+        if gdi is not None:
+            gdi.release()
 
         print(
             "AmbiWiz stopped."
